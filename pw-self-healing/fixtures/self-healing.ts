@@ -1,5 +1,6 @@
 import { test as base, Locator, Page } from '@playwright/test';
 import { createCopilot } from '@copilot-bridge/sdk';
+import { distance } from 'fastest-levenshtein';
 
 type LocatorMeta =
   | {
@@ -424,7 +425,15 @@ async function findBestTextMatch(
   let bestClickable = false;
 
   const clickableTags = new Set(['a', 'button', 'summary', 'label', 'input', 'textarea', 'select']);
-  const clickableRoles = new Set(['link', 'button', 'tab', 'menuitem', 'option', 'radio', 'checkbox']);
+  const clickableRoles = new Set([
+    'link',
+    'button',
+    'tab',
+    'menuitem',
+    'option',
+    'radio',
+    'checkbox',
+  ]);
 
   for (let index = 0; index < count; index += 1) {
     const candidate = candidates.nth(index);
@@ -439,9 +448,7 @@ async function findBestTextMatch(
     const score = levenshtein(normalizedTarget, normalized);
     const isClickable = clickableTags.has(info.tag) || clickableRoles.has(info.role);
 
-    const isBetter =
-      score < bestScore ||
-      (isClickable && !bestClickable && score <= bestScore + 2);
+    const isBetter = score < bestScore || (isClickable && !bestClickable && score <= bestScore + 2);
 
     if (isBetter) {
       bestScore = score;
@@ -472,7 +479,9 @@ async function findBestTextMatch(
   };
 }
 
-async function extractLocatorInfo(locator: Locator): Promise<{ text: string; tag: string; role: string }> {
+async function extractLocatorInfo(
+  locator: Locator,
+): Promise<{ text: string; tag: string; role: string }> {
   try {
     return await locator.evaluate(el => {
       const ariaLabel = el.getAttribute('aria-label') || '';
@@ -511,10 +520,12 @@ async function attemptTextLike(
 
   const looseRegex = buildLooseRegex(value);
   try {
-    await buildLocator(looseRegex).first().click({
-      ...clickOptions,
-      timeout: clickOptions?.timeout ?? 5000,
-    });
+    await buildLocator(looseRegex)
+      .first()
+      .click({
+        ...clickOptions,
+        timeout: clickOptions?.timeout ?? 5000,
+      });
     console.log(`Self-healing: retrying ${label} using fuzzy match ${looseRegex}`);
     return true;
   } catch (error) {
@@ -575,10 +586,7 @@ function normalizeText(value: string): string {
 
 function buildLooseRegex(value: string): RegExp {
   const normalized = normalizeText(value);
-  const patternFromWords = normalized
-    .split(' ')
-    .filter(Boolean)
-    .join('.*');
+  const patternFromWords = normalized.split(' ').filter(Boolean).join('.*');
   const fallback = escapeRegex(value);
   const pattern = patternFromWords || fallback;
   return new RegExp(pattern, 'i');
@@ -589,42 +597,7 @@ function escapeRegex(value: string): string {
 }
 
 function levenshtein(a: string, b: string): number {
-  if (a === b) {
-    return 0;
-  }
-
-  if (!a.length) {
-    return b.length;
-  }
-
-  if (!b.length) {
-    return a.length;
-  }
-
-  const matrix: number[][] = Array.from({ length: a.length + 1 }, () =>
-    new Array(b.length + 1).fill(0),
-  );
-
-  for (let i = 0; i <= a.length; i += 1) {
-    matrix[i][0] = i;
-  }
-
-  for (let j = 0; j <= b.length; j += 1) {
-    matrix[0][j] = j;
-  }
-
-  for (let i = 1; i <= a.length; i += 1) {
-    for (let j = 1; j <= b.length; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      matrix[i][j] = Math.min(
-        matrix[i - 1][j] + 1, // deletion
-        matrix[i][j - 1] + 1, // insertion
-        matrix[i - 1][j - 1] + cost, // substitution
-      );
-    }
-  }
-
-  return matrix[a.length][b.length];
+  return distance(a, b);
 }
 
 // Helper function to parse LLM response

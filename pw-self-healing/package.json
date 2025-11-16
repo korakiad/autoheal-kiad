@@ -27,6 +27,7 @@
     "tsup": "^8.5.1"
   },
   "dependencies": {
-    "@copilot-bridge/sdk": "file:C:/Playwright-playground/copilot-bridge-sdk-1.2.1 (1).tgz"
+    "@copilot-bridge/sdk": "file:C:/Playwright-playground/copilot-bridge-sdk-1.2.1 (1).tgz",
+    "fastest-levenshtein": "^1.0.16"
   }
 }
