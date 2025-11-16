@@ -1,4 +1,4 @@
-import { test as base, Locator, Page } from '@playwright/test';
+import { test as base, Locator, Page, Frame } from '@playwright/test';
 import { createCopilot } from '@copilot-bridge/sdk';
 import { distance } from 'fastest-levenshtein';
 
@@ -26,6 +26,11 @@ type LocatorMeta =
   | {
       method: 'getByTestId';
       testId: Parameters<Page['getByTestId']>[0];
+    }
+  | {
+      method: 'locator';
+      selector: Parameters<Page['locator']>[0];
+      options?: Parameters<Page['locator']>[1];
     }
   | undefined;
 
@@ -108,7 +113,11 @@ export const test = base.extend({
     page.locator = (selector: string, options?: any): Locator => {
       const loc = originalLocator(selector, options);
       const selectorInfo = (loc as any)._selector ?? selector;
-      return wrapLocator(loc, selectorInfo);
+      return wrapLocator(loc, selectorInfo, {
+        method: 'locator',
+        selector,
+        options,
+      });
     };
 
     // Intercept page.getByRole
@@ -305,16 +314,52 @@ async function attemptSelfHeal(page: Page, meta: LocatorMeta, clickOptions: any)
         'getByPlaceholder',
       );
     case 'getByTestId':
-      return attemptTextLike(
-        page,
-        () => page.getByTestId(buildLooseRegex(meta.testId as string)),
-        meta.testId,
-        clickOptions,
-        'getByTestId',
-      );
+      return attemptTestIdLike(page, meta.testId, clickOptions);
+    case 'locator':
+      return attemptLocatorSelfHeal(page, meta, clickOptions);
     default:
       return false;
   }
+}
+
+async function attemptLocatorSelfHeal(
+  page: Page,
+  meta: Extract<LocatorMeta, { method: 'locator' }>,
+  clickOptions: any,
+): Promise<boolean> {
+  const selector = meta.selector ? String(meta.selector) : '';
+  if (!selector) {
+    return false;
+  }
+
+  const frames = collectFrames(page);
+  const piercedSelector = pierceSelector(selector);
+
+  for (const frame of frames) {
+    try {
+      const loc = frame.locator(piercedSelector, meta.options);
+      if ((await loc.count()) === 0) {
+        continue;
+      }
+
+      await loc.first().click({
+        ...clickOptions,
+        timeout: clickOptions?.timeout ?? 5000,
+      });
+
+      console.log(
+        `Self-healing: retrying locator ${selector} using shadow-piercing selector ${piercedSelector} in frame ${frame.url()}`,
+      );
+      return true;
+    } catch (error) {
+      console.log(
+        `Self-healing locator attempt failed for selector ${selector} in frame ${frame.url()}:`,
+        String(error),
+      );
+    }
+  }
+
+  return false;
 }
 
 async function attemptRoleSelfHeal(
@@ -359,30 +404,33 @@ async function findBestRoleMatch(
     return null;
   }
 
-  const { name: _ignoredName, ...rest } = originalOptions ?? {};
-  const roleLocator = page.getByRole(role, rest as any);
-  const count = await roleLocator.count();
-
   let bestLocator: Locator | null = null;
   let bestText = '';
   let bestNormalized = '';
   let bestScore = Number.POSITIVE_INFINITY;
+  const frames = collectFrames(page);
+  const { name: _ignoredName, ...rest } = originalOptions ?? {};
 
-  for (let index = 0; index < count; index += 1) {
-    const candidate = roleLocator.nth(index);
-    const text = await extractLocatorText(candidate);
-    const normalized = normalizeText(text);
+  for (const frame of frames) {
+    const roleLocator = frame.getByRole(role, rest as any);
+    const count = await roleLocator.count();
 
-    if (!normalized) {
-      continue;
-    }
+    for (let index = 0; index < count; index += 1) {
+      const candidate = roleLocator.nth(index);
+      const text = await extractLocatorText(candidate);
+      const normalized = normalizeText(text);
 
-    const score = levenshtein(normalizedTarget, normalized);
-    if (score < bestScore) {
-      bestScore = score;
-      bestLocator = candidate;
-      bestText = text;
-      bestNormalized = normalized;
+      if (!normalized) {
+        continue;
+      }
+
+      const score = levenshtein(normalizedTarget, normalized);
+      if (score < bestScore) {
+        bestScore = score;
+        bestLocator = candidate;
+        bestText = text;
+        bestNormalized = normalized;
+      }
     }
   }
 
@@ -415,14 +463,13 @@ async function findBestTextMatch(
     return null;
   }
 
-  const candidates = page.locator('body *');
-  const count = Math.min(await candidates.count(), 400);
-
   let bestLocator: Locator | null = null;
   let bestText = '';
   let bestNormalized = '';
   let bestScore = Number.POSITIVE_INFINITY;
   let bestClickable = false;
+  const frames = collectFrames(page);
+  const maxPerFrame = 300;
 
   const clickableTags = new Set(['a', 'button', 'summary', 'label', 'input', 'textarea', 'select']);
   const clickableRoles = new Set([
@@ -435,27 +482,36 @@ async function findBestTextMatch(
     'checkbox',
   ]);
 
-  for (let index = 0; index < count; index += 1) {
-    const candidate = candidates.nth(index);
-    const info = await extractLocatorInfo(candidate);
-    const text = info.text;
-    const normalized = normalizeText(text);
+  for (const frame of frames) {
+    const candidates = frame.locator(pierceSelector('*'));
+    const count = Math.min(await candidates.count(), maxPerFrame);
 
-    if (!normalized) {
-      continue;
-    }
+    for (let index = 0; index < count; index += 1) {
+      const candidate = candidates.nth(index);
+      const info = await extractLocatorInfo(candidate);
+      const text = info.text;
+      const normalized = normalizeText(text);
 
-    const score = distance(normalizedTarget, normalized);
-    const isClickable = clickableTags.has(info.tag) || clickableRoles.has(info.role);
+      if (!normalized) {
+        continue;
+      }
 
-    const isBetter = score < bestScore || (isClickable && !bestClickable && score <= bestScore + 2);
+      const score = levenshtein(normalizedTarget, normalized);
+      const isClickable = clickableTags.has(info.tag) || clickableRoles.has(info.role);
 
-    if (isBetter) {
-      bestScore = score;
-      bestLocator = candidate;
-      bestText = text;
-      bestNormalized = normalized;
-      bestClickable = isClickable;
+      const clickableBonus = isClickable && !bestClickable;
+      const isBetter =
+        score < bestScore ||
+        (clickableBonus && score <= bestScore + 12) ||
+        (isClickable && bestClickable && score < bestScore);
+
+      if (isBetter) {
+        bestScore = score;
+        bestLocator = candidate;
+        bestText = text;
+        bestNormalized = normalized;
+        bestClickable = isClickable || bestClickable;
+      }
     }
   }
 
@@ -479,6 +535,96 @@ async function findBestTextMatch(
   };
 }
 
+async function findBestTestIdMatch(
+  page: Page,
+  targetTestId: string,
+): Promise<{ locator: Locator; matched: string; score: number } | null> {
+  const normalizedTarget = normalizeText(targetTestId);
+  if (!normalizedTarget) {
+    return null;
+  }
+
+  const frames = collectFrames(page);
+  const maxPerFrame = 300;
+  let bestLocator: Locator | null = null;
+  let bestTestId = '';
+  let bestScore = Number.POSITIVE_INFINITY;
+  let bestClickable = false;
+  const clickableTags = new Set(['a', 'button', 'summary', 'label', 'input', 'textarea', 'select']);
+  const clickableRoles = new Set(['link', 'button', 'tab', 'menuitem', 'option', 'radio', 'checkbox']);
+
+  for (const frame of frames) {
+    const candidates = frame.locator(pierceSelector('[data-testid]'));
+    const count = Math.min(await candidates.count(), maxPerFrame);
+
+    for (let index = 0; index < count; index += 1) {
+      const candidate = candidates.nth(index);
+      const value = await candidate.getAttribute('data-testid');
+      if (!value) {
+        continue;
+      }
+
+      const info = await extractLocatorInfo(candidate);
+      const normalized = normalizeText(value);
+      const score = levenshtein(normalizedTarget, normalized);
+      const isClickable = clickableTags.has(info.tag) || clickableRoles.has(info.role);
+
+      const clickableBonus = isClickable && !bestClickable;
+      const isBetter = score < bestScore || (clickableBonus && score <= bestScore + 12);
+
+      if (isBetter) {
+        bestScore = score;
+        bestLocator = candidate;
+        bestTestId = value;
+        bestClickable = isClickable || bestClickable;
+      }
+    }
+  }
+
+  if (!bestLocator) {
+    return null;
+  }
+
+  const allowedDistance = Math.max(1, Math.ceil(Math.max(normalizedTarget.length, bestTestId.length) * 0.7));
+  if (bestScore > allowedDistance) {
+    return null;
+  }
+
+  return { locator: bestLocator, matched: bestTestId, score: bestScore };
+}
+
+function collectFrames(page: Page): Frame[] {
+  const frames: Frame[] = [];
+  const seen = new Set<Frame>();
+
+  const visit = (frame: Frame) => {
+    if (seen.has(frame)) {
+      return;
+    }
+    seen.add(frame);
+    frames.push(frame);
+    for (const child of frame.childFrames()) {
+      visit(child);
+    }
+  };
+
+  visit(page.mainFrame());
+  return frames;
+}
+
+function pierceSelector(selector: string): string {
+  const lower = selector.toLowerCase();
+  if (
+    selector.startsWith(':light(') ||
+    lower.startsWith('xpath=') ||
+    lower.startsWith('//') ||
+    lower.startsWith('text=')
+  ) {
+    return selector;
+  }
+  return `:light(${selector})`;
+}
+
 async function extractLocatorInfo(
   locator: Locator,
 ): Promise<{ text: string; tag: string; role: string }> {
@@ -495,10 +641,13 @@ async function extractLocatorInfo(
         .join(' ')
         .trim();
 
-      const textContent =
-        (el as HTMLElement).innerText || el.textContent || el.getAttribute('name') || '';
+      const testId = el.getAttribute('data-testid') || '';
+      const nameAttr = el.getAttribute('name') || '';
 
-      const text = `${ariaLabel} ${labelledText} ${textContent}`.trim();
+      const textContent =
+        (el as HTMLElement).innerText || el.textContent || nameAttr || testId || '';
+
+      const text = `${ariaLabel} ${labelledText} ${testId} ${nameAttr} ${textContent}`.trim();
       return { text, tag, role };
     });
   } catch (error) {
@@ -553,6 +702,51 @@ async function attemptTextLike(
   }
 }
 
+async function attemptTestIdLike(
+  page: Page,
+  testId: string | RegExp,
+  clickOptions: any,
+): Promise<boolean> {
+  if (typeof testId !== 'string') {
+    return false;
+  }
+
+  const looseRegex = buildLooseRegex(testId);
+  try {
+    await page
+      .getByTestId(looseRegex)
+      .first()
+      .click({
+        ...clickOptions,
+        timeout: clickOptions?.timeout ?? 5000,
+      });
+    console.log(`Self-healing: retrying getByTestId using fuzzy match ${looseRegex}`);
+    return true;
+  } catch (error) {
+    console.log('Self-healing getByTestId fuzzy click failed:', String(error));
+  }
+
+  const bestMatch = await findBestTestIdMatch(page, testId);
+  if (!bestMatch) {
+    return false;
+  }
+
+  console.log(
+    `Self-healing: retrying getByTestId using closest test id "${bestMatch.matched}" (distance ${bestMatch.score})`,
+  );
+
+  try {
+    await bestMatch.locator.click({
+      ...clickOptions,
+      timeout: clickOptions?.timeout ?? 5000,
+    });
+    return true;
+  } catch (error) {
+    console.log('Self-healing getByTestId closest-match click failed:', String(error));
+    return false;
+  }
+}
+
 async function extractLocatorText(locator: Locator): Promise<string> {
   try {
     return await locator.evaluate(el => {
@@ -594,6 +788,45 @@ function buildLooseRegex(value: string): RegExp {
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+
+  if (!a.length) {
+    return b.length;
+  }
+
+  if (!b.length) {
+    return a.length;
+  }
+
+  const matrix: number[][] = Array.from({ length: a.length + 1 }, () =>
+    new Array(b.length + 1).fill(0),
+  );
+
+  for (let i = 0; i <= a.length; i += 1) {
+    matrix[i][0] = i;
+  }
+
+  for (let j = 0; j <= b.length; j += 1) {
+    matrix[0][j] = j;
+  }
+
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      matrix[i][j] = Math.min(
+        matrix[i - 1][j] + 1, // deletion
+        matrix[i][j - 1] + 1, // insertion
+        matrix[i - 1][j - 1] + cost, // substitution
+      );
+    }
+  }
+
+  return matrix[a.length][b.length];
 }
 
 // Helper function to parse LLM response

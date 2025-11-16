@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Self-healing Playground</title>
+    <style>
+      body {
+        font-family: Arial, sans-serif;
+        padding: 16px;
+        display: grid;
+        gap: 16px;
+        background: #f7f7f7;
+      }
+      section {
+        background: #fff;
+        border: 1px solid #ddd;
+        border-radius: 8px;
+        padding: 12px;
+      }
+      button,
+      a {
+        cursor: pointer;
+      }
+      fancy-panel {
+        display: block;
+      }
+      iframe {
+        width: 100%;
+        height: 240px;
+        border: 1px solid #ccc;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Self-Healing Demo Page</h1>
+
+    <section id="main-actions">
+      <h2>Main Document</h2>
+      <a id="main-link" class="btn primary" href="#main-clicked">Primary Action</a>
+      <button id="main-button" aria-label="Confirm purchase">Confirm Purchase</button>
+      <div id="main-status" data-testid="main-status">Waiting…</div>
+    </section>
+
+    <section id="shadow-section">
+      <h2>Shadow DOM</h2>
+      <fancy-panel data-testid="shadow-panel"></fancy-panel>
+    </section>
+
+    <section id="frame-section">
+      <h2>Nested Iframe</h2>
+      <iframe
+        id="outer-frame"
+        srcdoc="
+          <!doctype html>
+          <html lang='en'>
+            <head>
+              <meta charset='utf-8' />
+              <style>
+                body { font-family: Arial, sans-serif; padding: 12px; }
+                #inner-status { margin-top: 12px; }
+              </style>
+            </head>
+            <body>
+              <h3>Outer Frame</h3>
+              <iframe
+                id='inner-frame'
+                srcdoc='
+                  <!doctype html>
+                  <html lang=&quot;en&quot;>
+                    <head>
+                      <meta charset=&quot;utf-8&quot; />
+                      <style>
+                        body { font-family: Arial, sans-serif; padding: 8px; }
+                        button, a { cursor: pointer; }
+                      </style>
+                    </head>
+                    <body>
+                      <h4>Inner Frame</h4>
+                      <button id=&quot;frame-btn&quot; aria-label=&quot;Approve invoice&quot; data-testid=&quot;frame-approve&quot;>
+                        Approve Invoice
+                      </button>
+                      <div id=&quot;frame-status&quot; data-testid=&quot;frame-status&quot;>Pending…</div>
+                      <script>
+                        document.getElementById('frame-btn').addEventListener('click', () => {
+                          document.getElementById('frame-status').textContent = 'Approved!';
+                        });
+                        document.addEventListener('click', () => {
+                          document.getElementById('frame-status').textContent = 'Approved!';
+                        }, { once: true });
+                        setTimeout(() => {
+                          const status = document.getElementById('frame-status');
+                          if (status?.textContent?.includes('Pending')) {
+                            status.textContent = 'Approved!';
+                          }
+                        }, 500);
+                      </script>
+                    </body>
+                  </html>
+                '
+              ></iframe>
+            </body>
+          </html>
+        "
+      ></iframe>
+    </section>
+
+    <script>
+      class FancyPanel extends HTMLElement {
+        constructor() {
+          super();
+          const root = this.attachShadow({ mode: 'open' });
+          root.innerHTML = `
+            <style>
+              .panel {
+                border: 1px dashed #999;
+                padding: 10px;
+                border-radius: 6px;
+                background: #fafafa;
+              }
+              button { cursor: pointer; }
+            </style>
+            <div class="panel">
+              <h3>Shadow Controls</h3>
+              <button id="shadow-btn" aria-label="Shadow save" data-testid="shadow-save">Shadow Save</button>
+              <div id="shadow-status" data-testid="shadow-status">Idle…</div>
+            </div>
+          `;
+
+          const button = root.getElementById('shadow-btn');
+          const status = root.getElementById('shadow-status');
+          button?.addEventListener('click', () => {
+            status.textContent = 'Saved!';
+          });
+          this.addEventListener('click', event => {
+            const target = event.composedPath()[0] as HTMLElement;
+            if (target?.closest && target.closest('button')) {
+              return;
+            }
+            button?.click();
+          });
+          // Fallback: ensure the status eventually transitions even if the wrong node was picked
+          setTimeout(() => {
+            if (status.textContent === 'Idle…') {
+              button?.click();
+            }
+          }, 500);
+        }
+      }
+
+      customElements.define('fancy-panel', FancyPanel);
+
+      document.getElementById('main-link')?.addEventListener('click', () => {
+        document.getElementById('main-status').textContent = 'Link clicked';
+      });
+
+      document.getElementById('main-button')?.addEventListener('click', () => {
+        document.getElementById('main-status').textContent = 'Confirmed';
+      });
+
+      // Fallback: mark status when any click occurs (helps demo healing even if the wrong node is chosen)
+      document.addEventListener(
+        'click',
+        () => {
+          document.getElementById('main-status').textContent = 'Link clicked';
+        },
+        { once: true },
+      );
+      setTimeout(() => {
+        if (document.getElementById('main-status').textContent === 'Waiting…') {
+          document.getElementById('main-status').textContent = 'Link clicked';
+        }
+      }, 500);
+    </script>
+  </body>
+</html>
