@@ -445,7 +445,7 @@ async function findBestTextMatch(
       continue;
     }
 
-    const score = levenshtein(normalizedTarget, normalized);
+    const score = distance(normalizedTarget, normalized);
     const isClickable = clickableTags.has(info.tag) || clickableRoles.has(info.role);
 
     const isBetter = score < bestScore || (isClickable && !bestClickable && score <= bestScore + 2);
@@ -594,10 +594,6 @@ function buildLooseRegex(value: string): RegExp {
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function levenshtein(a: string, b: string): number {
-  return distance(a, b);
 }
 
 // Helper function to parse LLM response
