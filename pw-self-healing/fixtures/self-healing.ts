@@ -1,4 +1,4 @@
-import { test as base, Locator, Page, Frame } from '@playwright/test';
+import { test as base, Locator, Page, Frame, FrameLocator } from '@playwright/test';
 import { createCopilot } from '@copilot-bridge/sdk';
 import { createConsola } from 'consola';
 import * as parse5 from 'parse5';
@@ -40,6 +40,26 @@ type LocatorMeta =
     }
   | undefined;
 
+type HealAction =
+  | { type: 'click'; options?: Parameters<Locator['click']>[0] }
+  | {
+      type: 'fill';
+      value: Parameters<Locator['fill']>[0];
+      options?: Parameters<Locator['fill']>[1];
+    };
+
+const isLocatorLike = (candidate: any): candidate is Locator =>
+  !!candidate &&
+  typeof candidate === 'object' &&
+  typeof candidate.click === 'function' &&
+  typeof candidate.isVisible === 'function';
+
+const isFrameLocatorLike = (candidate: any): candidate is FrameLocator =>
+  !!candidate &&
+  typeof candidate === 'object' &&
+  typeof candidate.frameLocator === 'function' &&
+  typeof candidate.locator === 'function';
+
 export const test = base.extend({
   page: async ({ page }, use) => {
     // Helper function to wrap a locator with self-healing capabilities
@@ -48,38 +68,35 @@ export const test = base.extend({
       (loc as any).__selectorMeta = meta;
 
       const originalClick = loc.click.bind(loc);
+      const originalFill = loc.fill.bind(loc);
 
-      loc.click = async (options?: any) => {
-        const clickOptions = {
-          ...options,
-          // shorten default wait so we can heal before the whole test times out
-          timeout: options?.timeout ?? 5000,
-        };
-
-        // Capture HTML content BEFORE attempting click
-        // This ensures we have the page state even if the browser closes during healing
+      const runWithHealing = async <T>(action: HealAction, attempt: () => Promise<T>) => {
+        // Capture HTML content BEFORE attempting action
         let htmlSnapshot: string | null = null;
         try {
           htmlSnapshot = await safeGetPageContent(page);
         } catch (snapshotError) {
-          logger.debug('Could not capture HTML snapshot before click:', String(snapshotError));
+          logger.debug(
+            `Could not capture HTML snapshot before ${action.type}:`,
+            String(snapshotError),
+          );
         }
 
         try {
-          return await originalClick(clickOptions);
+          return await attempt();
         } catch (error) {
-          logger.warn(`Locator click failed for selector: ${selectorInfo}`);
+          logger.warn(`Locator ${action.type} failed for selector: ${selectorInfo}`);
 
           const healedWithLLM = await attemptLLMHeal({
             page,
             selectorInfo,
-            clickOptions,
+            action,
             originalError: error,
             htmlSnapshot, // Pass pre-captured HTML
           });
 
           if (healedWithLLM) {
-            logger.success(`LLM healing click succeeded for selector: ${selectorInfo}`);
+            logger.success(`LLM healing ${action.type} succeeded for selector: ${selectorInfo}`);
             return;
           }
 
@@ -88,7 +105,90 @@ export const test = base.extend({
         }
       };
 
-      return loc;
+      const handler: ProxyHandler<Locator> = {
+        get(target, prop, receiver) {
+          const value = Reflect.get(target, prop, receiver);
+
+          if (prop === 'click' && typeof value === 'function') {
+            return async (options?: Parameters<Locator['click']>[0]) => {
+              const clickOptions = {
+                ...options,
+                // shorten default wait so we can heal before the whole test times out
+                timeout: options?.timeout ?? 5000,
+              };
+
+              return runWithHealing({ type: 'click', options: clickOptions }, () =>
+                originalClick(clickOptions),
+              );
+            };
+          }
+
+          if (prop === 'fill' && typeof value === 'function') {
+            return async (
+              valueToFill: Parameters<Locator['fill']>[0],
+              options?: Parameters<Locator['fill']>[1],
+            ) => {
+              const fillOptions = {
+                ...options,
+                timeout: options?.timeout ?? 5000,
+              };
+
+              return runWithHealing(
+                { type: 'fill', value: valueToFill, options: fillOptions },
+                () => originalFill(valueToFill, fillOptions),
+              );
+            };
+          }
+
+          if (typeof value === 'function') {
+            return (...args: any[]) => {
+              const result = (value as (...args: any[]) => unknown).apply(target, args);
+              if (isLocatorLike(result)) {
+                const childSelectorInfo = (result as any)._selector ?? selectorInfo;
+                const childMeta = (result as any).__selectorMeta ?? meta;
+                return wrapLocator(result, childSelectorInfo, childMeta);
+              }
+              if (isFrameLocatorLike(result)) {
+                const childSelectorInfo = `${selectorInfo}.${String(prop)}(..)`;
+                return wrapFrameLocator(result, childSelectorInfo);
+              }
+              return result;
+            };
+          }
+
+          return value;
+        },
+      };
+
+      return new Proxy(loc, handler) as Locator;
+    };
+
+    const wrapFrameLocator = (frameLoc: FrameLocator, selectorInfo: string): FrameLocator => {
+      const handler: ProxyHandler<FrameLocator> = {
+        get(target, prop, receiver) {
+          const value = Reflect.get(target, prop, receiver);
+
+          if (typeof value === 'function') {
+            return (...args: any[]) => {
+              const result = (value as (...args: any[]) => unknown).apply(target, args);
+              if (isLocatorLike(result)) {
+                const childSelectorInfo =
+                  (result as any)._selector ?? `${selectorInfo}.${String(prop)}`;
+                return wrapLocator(result, childSelectorInfo);
+              }
+              if (isFrameLocatorLike(result)) {
+                const childSelectorInfo = `${selectorInfo}.${String(prop)}(..)`;
+                return wrapFrameLocator(result, childSelectorInfo);
+              }
+              return result;
+            };
+          }
+
+          return value;
+        },
+      };
+
+      return new Proxy(frameLoc, handler) as FrameLocator;
     };
 
     // Intercept page.locator
@@ -101,6 +201,14 @@ export const test = base.extend({
         selector,
         options,
       });
+    };
+
+    // Intercept page.frameLocator to preserve healing through frame chains
+    const originalFrameLocator = page.frameLocator.bind(page);
+    page.frameLocator = (selector: string, options?: any): FrameLocator => {
+      const frameLoc = originalFrameLocator(selector, options);
+      const selectorInfo = `frameLocator(${JSON.stringify(selector)})`;
+      return wrapFrameLocator(frameLoc, selectorInfo);
     };
 
     // Intercept page.getByRole
@@ -271,7 +379,7 @@ export const expect = test.expect;
 async function attemptLLMHeal(args: {
   page: Page;
   selectorInfo: string;
-  clickOptions: any;
+  action: HealAction;
   originalError: unknown;
   htmlSnapshot?: string | null;
 }): Promise<boolean> {
@@ -318,17 +426,22 @@ async function attemptLLMHeal(args: {
 
   for (const suggestion of selectors) {
     const locator = buildLocatorFromSuggestion(args.page, suggestion);
+    const actionOptions = {
+      ...(args.action.options ?? {}),
+      timeout: args.action.options?.timeout ?? 8000,
+    };
 
     if (!locator) {
       continue;
     }
-    logger.info(`Attempting LLM healing with suggestion: ${suggestion}`);
+    logger.info(`Attempting LLM healing for ${args.action.type} with suggestion: ${suggestion}`);
 
     try {
-      await locator.first().click({
-        ...args.clickOptions,
-        timeout: args.clickOptions?.timeout ?? 8000,
-      });
+      if (args.action.type === 'click') {
+        await locator.first().click(actionOptions);
+      } else {
+        await locator.first().fill(args.action.value, actionOptions);
+      }
       logger.success(`LLM healing succeeded using suggestion: ${suggestion}`);
       return true;
     } catch (attemptError) {
@@ -359,6 +472,51 @@ function collectFrames(page: Page): Frame[] {
 
   visit(page.mainFrame());
   return frames;
+}
+
+async function describeFrame(frame: Frame): Promise<string> {
+  // Build a breadcrumb-like descriptor so LLM suggestions include iframe context
+  const segments: string[] = [];
+  let current: Frame | null = frame;
+
+  while (current) {
+    if (!current.parentFrame()) {
+      segments.unshift('main');
+      break;
+    }
+
+    try {
+      const elementHandle = await current.frameElement();
+      const info = await elementHandle.evaluate(el => ({
+        id: (el as HTMLElement).id || '',
+        name: (el as HTMLIFrameElement).name || '',
+        testId: el.getAttribute('data-testid') || '',
+        src: (el as HTMLIFrameElement).src || '',
+      }));
+
+      let label = 'iframe';
+      if (info.id) {
+        label = `iframe#${info.id}`;
+      } else if (info.testId) {
+        label = `iframe[data-testid="${info.testId}"]`;
+      } else if (info.name) {
+        label = `iframe[name="${info.name}"]`;
+      } else if (info.src) {
+        label = `iframe[src="${info.src}"]`;
+      }
+
+      segments.unshift(label);
+    } catch (error) {
+      logger.debug('Could not describe frame element:', String(error));
+      segments.unshift('iframe');
+    }
+
+    current = current.parentFrame();
+  }
+
+  const path = segments.join(' > ');
+  const url = frame.url();
+  return url ? `${path} | url=${url}` : path;
 }
 
 function cleanHtmlContent(html: string): string {
@@ -423,9 +581,10 @@ async function safeGetPageContent(page: Page): Promise<string | null> {
 
     for (const frame of frames) {
       try {
+        const frameLabel = await describeFrame(frame);
         const content = await frame.content();
         const cleaned = cleanHtmlContent(content);
-        contents.push(`---FRAME: ${frame.url()}---\n${cleaned}`);
+        contents.push(`---FRAME: ${frameLabel}---\n${cleaned}`);
       } catch (frameError) {
         logger.warn(`Could not capture content for frame ${frame.url()}:`, String(frameError));
         contents.push(
@@ -447,24 +606,44 @@ function buildLocatorFromSuggestion(page: Page, suggestion: string): Locator | n
     .trim()
     .replace(/^await\s+/, '')
     .replace(/;$/, '');
+
   if (!sanitized) {
     return null;
   }
 
-  const match = sanitized.match(
-    /^page\.(getByRole|getByText|getByLabel|getByPlaceholder|getByTestId|locator)\(([\s\S]*)\)$/,
-  );
-
-  if (!match) {
-    logger.debug(`Unsupported LLM locator suggestion "${suggestion}"`);
+  if (!sanitized.startsWith('page.')) {
+    logger.debug(`LLM locator suggestion does not start with page.* "${suggestion}"`);
     return null;
   }
 
-  const [, method, argsSource] = match;
+  // Avoid executing obviously unsafe code
+  if (sanitized.includes(';')) {
+    logger.debug(`LLM locator suggestion rejected due to unexpected delimiter "${suggestion}"`);
+    return null;
+  }
 
   try {
-    const factory = new Function('page', `return page.${method}(${argsSource});`);
-    return factory(page) as Locator;
+    const factory = new Function('page', `return (${sanitized});`);
+    const result = factory(page);
+
+    if (isLocatorLike(result)) {
+      return result;
+    }
+
+    // Handle FrameLocator by coercing to a root locator, preserving chain context
+    if (isFrameLocatorLike(result)) {
+      try {
+        const rootLocator = result.locator(':scope');
+        if (isLocatorLike(rootLocator)) {
+          return rootLocator;
+        }
+      } catch {
+        // ignore and fall through to log below
+      }
+    }
+
+    logger.debug(`LLM locator suggestion did not resolve to a locator "${suggestion}"`);
+    return null;
   } catch (error) {
     logger.warn(`Failed to build locator from LLM suggestion "${suggestion}":`, String(error));
     return null;
@@ -535,6 +714,7 @@ function attemptFallbackParsing(response: string): string[] {
     /page\.getByPlaceholder\([^)]+\)/g,
     /page\.getByTestId\([^)]+\)/g,
     /page\.locator\([^)]+\)/g,
+    /page\.frameLocator\([^)]+\)(?:\.frameLocator\([^)]+\))*\.(?:getByRole|getByText|getByLabel|getByPlaceholder|getByTestId|locator)\([^)]+\)/g,
   ];
 
   for (const pattern of patterns) {
@@ -571,7 +751,9 @@ async function sendToLLMForHealing(payload: {
     return { raw: 'No HTML content available', selectors: [] };
   }
 
-  const copilot = createCopilot();
+  const copilot = createCopilot({
+    defaultModel: 'claude-sonnet-4.5',
+  });
 
   const systemInstructions = `You are an expert in Playwright test automation with deep knowledge of creating resilient locators. Examine the HTML structure and error details to recommend the most effective alternative locator.
 
@@ -607,6 +789,7 @@ Analyze the provided HTML and recommend a reliable Playwright locator to target 
 - page.getByLabel(text)
 - page.getByPlaceholder(text)
 - page.getByTestId(testId)
+- If the element is inside an <iframe>, include the full chain of frame locators using page.frameLocator(...), and nest additional frameLocator calls for deeper frames before the final locator.
 
 Respond with ONLY the JSON object containing the "selectors" array. No other text or formatting.`;
 
