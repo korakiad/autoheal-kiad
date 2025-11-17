@@ -1,6 +1,7 @@
 import { test as base, Locator, Page, Frame } from '@playwright/test';
 import { createCopilot } from '@copilot-bridge/sdk';
 import { createConsola } from 'consola';
+import * as parse5 from 'parse5';
 
 // Create a custom consola instance with SelfHeal tag
 const logger = createConsola({
@@ -342,6 +343,59 @@ function collectFrames(page: Page): Frame[] {
   return frames;
 }
 
+function cleanHtmlContent(html: string): string {
+  try {
+    const document = parse5.parse(html);
+    const cleanedParts: string[] = [];
+
+    const tagsToRemove = new Set(['head', 'script', 'style', 'meta', 'link', 'noscript']);
+
+    const traverse = (node: any) => {
+      if (node.nodeName && tagsToRemove.has(node.nodeName)) {
+        return;
+      }
+
+      if (node.nodeName === '#text' && node.value) {
+        const trimmed = node.value.trim();
+        if (trimmed) {
+          cleanedParts.push(trimmed);
+        }
+        return;
+      }
+
+      if (node.nodeName && node.nodeName !== '#document' && node.nodeName !== 'html') {
+        const attrs = node.attrs || [];
+        const attrString = attrs.map((attr: any) => `${attr.name}="${attr.value}"`).join(' ');
+
+        cleanedParts.push(`<${node.nodeName}${attrString ? ' ' + attrString : ''}>`);
+      }
+
+      if (node.childNodes) {
+        for (const child of node.childNodes) {
+          traverse(child);
+        }
+      }
+
+      if (
+        node.nodeName &&
+        node.nodeName !== '#document' &&
+        node.nodeName !== 'html' &&
+        node.nodeName !== '#text'
+      ) {
+        cleanedParts.push(`</${node.nodeName}>`);
+      }
+    };
+
+    traverse(document);
+
+    // Join and normalize whitespace
+    return cleanedParts.join(' ').replace(/\s+/g, ' ').trim();
+  } catch (error) {
+    logger.warn('Failed to clean HTML, using original:', String(error));
+    return html;
+  }
+}
+
 async function safeGetPageContent(page: Page): Promise<string | null> {
   try {
     await page.waitForLoadState('domcontentloaded', { timeout: 2000 }).catch(() => undefined);
@@ -352,7 +406,8 @@ async function safeGetPageContent(page: Page): Promise<string | null> {
     for (const frame of frames) {
       try {
         const content = await frame.content();
-        contents.push(`---FRAME: ${frame.url()}---\n${content}`);
+        const cleaned = cleanHtmlContent(content);
+        contents.push(`---FRAME: ${frame.url()}---\n${cleaned}`);
       } catch (frameError) {
         logger.warn(`Could not capture content for frame ${frame.url()}:`, String(frameError));
         contents.push(
