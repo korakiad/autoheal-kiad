@@ -517,7 +517,7 @@ Provide only the suggested locator code as a string.`,
     },
   );
 
-  const rawResponse = answer as string;
+  const rawResponse = answer;
   logger.debug('LLM raw response:', rawResponse);
   const selectors = parseResponse(rawResponse);
 
