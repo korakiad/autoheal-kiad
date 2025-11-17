@@ -56,6 +56,15 @@ export const test = base.extend({
           timeout: options?.timeout ?? 5000,
         };
 
+        // Capture HTML content BEFORE attempting click
+        // This ensures we have the page state even if the browser closes during healing
+        let htmlSnapshot: string | null = null;
+        try {
+          htmlSnapshot = await safeGetPageContent(page);
+        } catch (snapshotError) {
+          logger.debug('Could not capture HTML snapshot before click:', String(snapshotError));
+        }
+
         try {
           return await originalClick(clickOptions);
         } catch (error) {
@@ -66,6 +75,7 @@ export const test = base.extend({
             selectorInfo,
             clickOptions,
             originalError: error,
+            htmlSnapshot, // Pass pre-captured HTML
           });
 
           if (healedWithLLM) {
@@ -263,8 +273,16 @@ async function attemptLLMHeal(args: {
   selectorInfo: string;
   clickOptions: any;
   originalError: unknown;
+  htmlSnapshot?: string | null;
 }): Promise<boolean> {
-  const html = await safeGetPageContent(args.page);
+  // Use pre-captured HTML snapshot if available, otherwise try to capture now
+  let html = args.htmlSnapshot;
+  
+  if (!html) {
+    logger.debug('No HTML snapshot provided, attempting to capture now...');
+    html = await safeGetPageContent(args.page);
+  }
+  
   if (!html) {
     logger.warn('Skipping LLM healing - page content unavailable');
     return false;
@@ -279,8 +297,8 @@ async function attemptLLMHeal(args: {
         html,
         error: String(args.originalError),
       }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('LLM healing timeout')), 10000),
+      new Promise<never>(
+        (_, reject) => setTimeout(() => reject(new Error('LLM healing timeout')), 40000), // Increased to 40 seconds
       ),
     ]);
 
@@ -456,22 +474,83 @@ function buildLocatorFromSuggestion(page: Page, suggestion: string): Locator | n
 // Helper function to parse LLM response
 function parseResponse(response: string): string[] {
   try {
+    logger.debug('Parsing LLM response, length:', response.length);
+    logger.debug('First 500 chars of response:', response.substring(0, 500));
+
     // Remove markdown code block syntax if present
     let cleanedResponse = response.trim();
     const jsonBlockRegex = /```(?:json)?\s*([\s\S]*?)\s*```/;
     const match = cleanedResponse.match(jsonBlockRegex);
 
     if (match) {
+      logger.debug('Found markdown code block, extracting...');
       cleanedResponse = match[1].trim();
     }
 
+    // Remove any ANSI color codes or special characters that CLI might add
+    cleanedResponse = cleanedResponse
+      .replace(/\u001b\[[\d;]*m/g, '') // Remove ANSI codes
+      .replace(/^●\s*/gm, '') // Remove bullet points
+      .trim();
+
+    logger.debug('Cleaned response for parsing:', cleanedResponse.substring(0, 500));
+
+    // Try to find JSON object in the response if it's embedded in text
+    const jsonMatch = cleanedResponse.match(/\{[\s\S]*"selectors"[\s\S]*\}/);
+    if (jsonMatch) {
+      logger.debug('Found JSON object in response, extracting...');
+      cleanedResponse = jsonMatch[0];
+    }
+
     const parsed = JSON.parse(cleanedResponse);
-    return parsed.selectors || [];
+    logger.debug('Successfully parsed JSON:', parsed);
+
+    if (!parsed.selectors || !Array.isArray(parsed.selectors)) {
+      logger.warn('Response missing "selectors" array or it is not an array');
+      return [];
+    }
+
+    logger.info(`Parsed ${parsed.selectors.length} selector(s) from LLM response`);
+    return parsed.selectors;
   } catch (error) {
-    console.error('Failed to parse LLM response:', error);
-    console.error('Raw response:', response);
-    return [];
+    logger.error('Failed to parse LLM response:', error);
+    logger.error('Raw response (full):', response);
+    logger.error('Response type:', typeof response);
+    
+    // Last resort: try to extract locator suggestions from text
+    logger.warn('Attempting fallback parsing...');
+    return attemptFallbackParsing(response);
   }
+}
+
+// Fallback parser for when JSON parsing fails
+function attemptFallbackParsing(response: string): string[] {
+  const selectors: string[] = [];
+  
+  // Look for common locator patterns in the text
+  const patterns = [
+    /page\.getByRole\([^)]+\)/g,
+    /page\.getByText\([^)]+\)/g,
+    /page\.getByLabel\([^)]+\)/g,
+    /page\.getByPlaceholder\([^)]+\)/g,
+    /page\.getByTestId\([^)]+\)/g,
+    /page\.locator\([^)]+\)/g,
+  ];
+
+  for (const pattern of patterns) {
+    const matches = response.match(pattern);
+    if (matches) {
+      selectors.push(...matches);
+    }
+  }
+
+  if (selectors.length > 0) {
+    logger.info(`Fallback parsing found ${selectors.length} selector(s)`);
+  } else {
+    logger.error('Fallback parsing found no selectors');
+  }
+
+  return selectors;
 }
 
 // your external integration stub
@@ -480,9 +559,40 @@ async function sendToLLMForHealing(payload: {
   html: string;
   error: string;
 }): Promise<{ raw: string; selectors: string[] }> {
+  // Check if HTML content is actually available
+  const hasValidHtml =
+    payload.html &&
+    !payload.html.includes('[Content unavailable') &&
+    payload.html.trim().length > 100;
+
+  if (!hasValidHtml) {
+    logger.warn('HTML content unavailable or insufficient for LLM healing');
+    // Return empty selectors to skip healing attempt
+    return { raw: 'No HTML content available', selectors: [] };
+  }
+
   const copilot = createCopilot();
-  const answer = await copilot.ask(
-    `A Playwright test encountered a failure - the locator was unable to locate the element on the page.
+
+  const systemInstructions = `You are an expert in Playwright test automation with deep knowledge of creating resilient locators. Examine the HTML structure and error details to recommend the most effective alternative locator.
+
+CRITICAL INSTRUCTIONS:
+1. Respond with ONLY raw JSON - do NOT wrap your response in markdown code blocks or backticks
+2. Do NOT include any explanatory text before or after the JSON
+3. The JSON must start with { and end with }
+4. Include at least three alternative locator options in a "selectors" array
+
+Example response format (return EXACTLY like this, nothing else):
+{
+  "selectors": [
+    "page.getByRole('button', { name: 'Submit' })",
+    "page.locator('button.submit-btn')",
+    "page.getByText('Submit')"
+  ]
+}`;
+
+  const userPrompt = `${systemInstructions}
+
+A Playwright test encountered a failure - the locator was unable to locate the element on the page.
     
 Failed selector: ${payload.selector}
 Error message: ${payload.error}
@@ -498,24 +608,48 @@ Analyze the provided HTML and recommend a reliable Playwright locator to target 
 - page.getByPlaceholder(text)
 - page.getByTestId(testId)
 
-Provide only the suggested locator code as a string.`,
-    {
-      systemPrompt: `You are an expert in Playwright test automation with deep knowledge of creating resilient locators. Examine the HTML structure and error details to recommend the most effective alternative locator.
-        
-        IMPORTANT: Respond with ONLY raw JSON - do NOT wrap your response in markdown code blocks or backticks.
-        
-        Include at least three alternative locator options in a "selectors" array.
-        
-        Example response format (return exactly like this, without \`\`\`json wrapper):
-        {
-          "selectors": [
-            "page.getByRole('button', { name: 'Submit' })",
-            "page.locator('button.submit-btn')",
-            "page.getByText('Submit')"
-          ]
-        }`,
-    },
-  );
+Respond with ONLY the JSON object containing the "selectors" array. No other text or formatting.`;
+
+  let answer: string;
+
+  try {
+    // Try using .ask() method first (VS Code extension)
+    // const response = await copilot.ask(userPrompt, {
+    //   systemPrompt: systemInstructions,
+    // });
+    // answer = response;
+    throw new Error('.ask() method not implemented in this context');
+  } catch (error) {
+    // Fallback to CLI provider if .ask() is not available
+    logger.warn('VS Code extension .ask() not available, falling back to CLI provider');
+
+    const { CopilotCliProvider } = await import('@copilot-bridge/sdk');
+    const cliProvider = new CopilotCliProvider({
+      model: 'claude-sonnet-4.5',
+      timeout: 30000, // Increase timeout to 30 seconds
+    });
+
+    logger.info('Sending prompt to CLI provider...');
+
+    try {
+      const cliResponse = await cliProvider.sendPrompt(userPrompt, {});
+
+      logger.info('CLI provider response received');
+      logger.debug('CLI response structure:', JSON.stringify(cliResponse, null, 2));
+
+      // Extract output from CLI response
+      if (cliResponse && typeof cliResponse === 'object' && 'output' in cliResponse) {
+        answer = cliResponse.output;
+        logger.debug('Extracted answer from CLI response');
+      } else {
+        logger.error('Unexpected CLI response format:', cliResponse);
+        throw new Error('Unexpected CLI response format');
+      }
+    } catch (cliError) {
+      logger.error('CLI provider error:', String(cliError));
+      throw cliError;
+    }
+  }
 
   const rawResponse = answer;
   logger.debug('LLM raw response:', rawResponse);
