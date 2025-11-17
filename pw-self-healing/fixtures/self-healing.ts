@@ -360,6 +360,7 @@ async function safeGetPageContent(page: Page): Promise<string | null> {
         );
       }
     }
+    logger.debug('Captured page content:', contents.join('\n\n'));
 
     return contents.join('\n\n');
   } catch (contentError) {
