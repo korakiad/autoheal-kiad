@@ -28,7 +28,6 @@
   },
   "dependencies": {
     "@copilot-bridge/sdk": "file:C:/Playwright-playground/copilot-bridge-sdk-1.2.1 (1).tgz",
-    "consola": "^3.4.2",
-    "fastest-levenshtein": "^1.0.16"
+    "consola": "^3.4.2"
   }
 }
