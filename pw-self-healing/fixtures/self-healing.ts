@@ -1,6 +1,12 @@
 import { test as base, Locator, Page, Frame } from '@playwright/test';
 import { createCopilot } from '@copilot-bridge/sdk';
 import { distance } from 'fastest-levenshtein';
+import { createConsola } from 'consola';
+
+// Create a custom consola instance with SelfHeal tag
+const logger = createConsola({
+  level: 4, // 0: fatal, 1: error, 2: warn, 3: info, 4: debug
+}).withTag('SelfHeal');
 
 type LocatorMeta =
   | {
@@ -38,7 +44,7 @@ export const test = base.extend({
   page: async ({ page }, use) => {
     // Helper function to wrap a locator with self-healing capabilities
     const wrapLocator = (loc: Locator, selectorInfo: string, meta?: LocatorMeta): Locator => {
-      console.log('Locator created for selector:', selectorInfo);
+      logger.debug(`Locator created for selector: ${selectorInfo}`);
       (loc as any).__selectorMeta = meta;
 
       const originalClick = loc.click.bind(loc);
@@ -53,7 +59,7 @@ export const test = base.extend({
         try {
           return await originalClick(clickOptions);
         } catch (error) {
-          console.log(`Locator click failed for selector: ${selectorInfo}`);
+          logger.warn(`Locator click failed for selector: ${selectorInfo}`);
 
           // quick self-healing attempt before consulting the LLM
           // const healed = await attemptSelfHeal(
@@ -74,7 +80,7 @@ export const test = base.extend({
           });
 
           if (healedWithLLM) {
-            console.log(`LLM healing click succeeded for selector: ${selectorInfo}`);
+            logger.success(`LLM healing click succeeded for selector: ${selectorInfo}`);
             return;
           }
 
@@ -267,7 +273,7 @@ async function attemptLLMHeal(args: {
 }): Promise<boolean> {
   const html = await safeGetPageContent(args.page);
   if (!html) {
-    console.log('Skipping LLM healing - page content unavailable');
+    logger.warn('Skipping LLM healing - page content unavailable');
     return false;
   }
 
@@ -286,14 +292,16 @@ async function attemptLLMHeal(args: {
     ]);
 
     selectors =
-      response?.selectors?.filter((selector: string) => typeof selector === 'string' && selector.trim()) ?? [];
+      response?.selectors?.filter(
+        (selector: string) => typeof selector === 'string' && selector.trim(),
+      ) ?? [];
   } catch (healingError) {
-    console.log('LLM healing failed:', String(healingError));
+    logger.error('LLM healing failed:', String(healingError));
     return false;
   }
 
   if (!selectors.length) {
-    console.log('LLM healing returned no selectors');
+    logger.warn('LLM healing returned no selectors');
     return false;
   }
 
@@ -309,10 +317,10 @@ async function attemptLLMHeal(args: {
         ...args.clickOptions,
         timeout: args.clickOptions?.timeout ?? 8000,
       });
-      console.log(`LLM healing succeeded using suggestion: ${suggestion}`);
+      logger.success(`LLM healing succeeded using suggestion: ${suggestion}`);
       return true;
     } catch (attemptError) {
-      console.log(
+      logger.warn(
         `LLM healing attempt failed for suggestion "${suggestion}":`,
         String(attemptError),
       );
@@ -884,15 +892,34 @@ function levenshtein(a: string, b: string): number {
 async function safeGetPageContent(page: Page): Promise<string | null> {
   try {
     await page.waitForLoadState('domcontentloaded', { timeout: 2000 }).catch(() => undefined);
-    return await page.content();
+
+    const frames = collectFrames(page);
+    const contents: string[] = [];
+
+    for (const frame of frames) {
+      try {
+        const content = await frame.content();
+        contents.push(`---FRAME: ${frame.url()}---\n${content}`);
+      } catch (frameError) {
+        logger.warn(`Could not capture content for frame ${frame.url()}:`, String(frameError));
+        contents.push(
+          `---FRAME: ${frame.url()}---\n[Content unavailable - cross-origin or access denied]`,
+        );
+      }
+    }
+
+    return contents.join('\n\n');
   } catch (contentError) {
-    console.log('Could not capture page content - page may be closed:', String(contentError));
+    logger.warn('Could not capture page content - page may be closed:', String(contentError));
     return null;
   }
 }
 
 function buildLocatorFromSuggestion(page: Page, suggestion: string): Locator | null {
-  const sanitized = suggestion.trim().replace(/^await\s+/, '').replace(/;$/, '');
+  const sanitized = suggestion
+    .trim()
+    .replace(/^await\s+/, '')
+    .replace(/;$/, '');
   if (!sanitized) {
     return null;
   }
@@ -902,7 +929,7 @@ function buildLocatorFromSuggestion(page: Page, suggestion: string): Locator | n
   );
 
   if (!match) {
-    console.log(`Unsupported LLM locator suggestion "${suggestion}"`);
+    logger.debug(`Unsupported LLM locator suggestion "${suggestion}"`);
     return null;
   }
 
@@ -912,7 +939,7 @@ function buildLocatorFromSuggestion(page: Page, suggestion: string): Locator | n
     const factory = new Function('page', `return page.${method}(${argsSource});`);
     return factory(page) as Locator;
   } catch (error) {
-    console.log(`Failed to build locator from LLM suggestion "${suggestion}":`, String(error));
+    logger.warn(`Failed to build locator from LLM suggestion "${suggestion}":`, String(error));
     return null;
   }
 }
