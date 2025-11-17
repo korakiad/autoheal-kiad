@@ -5,7 +5,7 @@ import * as parse5 from 'parse5';
 
 // Create a custom consola instance with SelfHeal tag
 const logger = createConsola({
-  level: 4, // 0: fatal, 1: error, 2: warn, 3: info, 4: debug
+  level: 3, // 0: fatal, 1: error, 2: warn, 3: info, 4: debug
 }).withTag('SelfHeal');
 
 type LocatorMeta =
@@ -277,12 +277,12 @@ async function attemptLLMHeal(args: {
 }): Promise<boolean> {
   // Use pre-captured HTML snapshot if available, otherwise try to capture now
   let html = args.htmlSnapshot;
-  
+
   if (!html) {
     logger.debug('No HTML snapshot provided, attempting to capture now...');
     html = await safeGetPageContent(args.page);
   }
-  
+
   if (!html) {
     logger.warn('Skipping LLM healing - page content unavailable');
     return false;
@@ -516,7 +516,7 @@ function parseResponse(response: string): string[] {
     logger.error('Failed to parse LLM response:', error);
     logger.error('Raw response (full):', response);
     logger.error('Response type:', typeof response);
-    
+
     // Last resort: try to extract locator suggestions from text
     logger.warn('Attempting fallback parsing...');
     return attemptFallbackParsing(response);
@@ -526,7 +526,7 @@ function parseResponse(response: string): string[] {
 // Fallback parser for when JSON parsing fails
 function attemptFallbackParsing(response: string): string[] {
   const selectors: string[] = [];
-  
+
   // Look for common locator patterns in the text
   const patterns = [
     /page\.getByRole\([^)]+\)/g,
@@ -614,11 +614,11 @@ Respond with ONLY the JSON object containing the "selectors" array. No other tex
 
   try {
     // Try using .ask() method first (VS Code extension)
-    // const response = await copilot.ask(userPrompt, {
-    //   systemPrompt: systemInstructions,
-    // });
-    // answer = response;
-    throw new Error('.ask() method not implemented in this context');
+    const response = await copilot.ask(userPrompt, {
+      systemPrompt: systemInstructions,
+    });
+    answer = response;
+    // throw new Error('.ask() method not implemented in this context');
   } catch (error) {
     // Fallback to CLI provider if .ask() is not available
     logger.warn('VS Code extension .ask() not available, falling back to CLI provider');
