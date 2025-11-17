@@ -56,48 +56,26 @@ export const test = base.extend({
           console.log(`Locator click failed for selector: ${selectorInfo}`);
 
           // quick self-healing attempt before consulting the LLM
-          const healed = await attemptSelfHeal(
+          // const healed = await attemptSelfHeal(
+          //   page,
+          //   (loc as any).__selectorMeta as LocatorMeta,
+          //   clickOptions,
+          // );
+          // if (healed) {
+          //   console.log(`Self-healing click succeeded for selector: ${selectorInfo}`);
+          //   return;
+          // }
+
+          const healedWithLLM = await attemptLLMHeal({
             page,
-            (loc as any).__selectorMeta as LocatorMeta,
+            selectorInfo,
             clickOptions,
-          );
-          if (healed) {
-            console.log(`Self-healing click succeeded for selector: ${selectorInfo}`);
+            originalError: error,
+          });
+
+          if (healedWithLLM) {
+            console.log(`LLM healing click succeeded for selector: ${selectorInfo}`);
             return;
-          }
-
-          // capture current HTML - wrap in try-catch in case page is already closed
-          let html = '';
-          let canCallLLM = true;
-          try {
-            html = await page.content();
-          } catch (contentError) {
-            console.log(
-              'Could not capture page content - page may be closed:',
-              String(contentError),
-            );
-            canCallLLM = false;
-          }
-
-          // Only call LLM healing service if we have valid page content
-          if (canCallLLM && html) {
-            try {
-              // Add timeout to prevent hanging
-              await Promise.race([
-                sendToLLMForHealing({
-                  selector: selectorInfo,
-                  html,
-                  error: String(error),
-                }),
-                new Promise((_, reject) =>
-                  setTimeout(() => reject(new Error('LLM healing timeout')), 10000),
-                ),
-              ]);
-            } catch (healingError) {
-              console.log('LLM healing failed:', String(healingError));
-            }
-          } else {
-            console.log('Skipping LLM healing - page content unavailable');
           }
 
           // rethrow so tests still fail (or you can handle it differently)
@@ -281,6 +259,69 @@ export const test = base.extend({
 
 export const expect = test.expect;
 
+async function attemptLLMHeal(args: {
+  page: Page;
+  selectorInfo: string;
+  clickOptions: any;
+  originalError: unknown;
+}): Promise<boolean> {
+  const html = await safeGetPageContent(args.page);
+  if (!html) {
+    console.log('Skipping LLM healing - page content unavailable');
+    return false;
+  }
+
+  let selectors: string[] = [];
+
+  try {
+    const response = await Promise.race([
+      sendToLLMForHealing({
+        selector: args.selectorInfo,
+        html,
+        error: String(args.originalError),
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('LLM healing timeout')), 10000),
+      ),
+    ]);
+
+    selectors =
+      response?.selectors?.filter((selector: string) => typeof selector === 'string' && selector.trim()) ?? [];
+  } catch (healingError) {
+    console.log('LLM healing failed:', String(healingError));
+    return false;
+  }
+
+  if (!selectors.length) {
+    console.log('LLM healing returned no selectors');
+    return false;
+  }
+
+  for (const suggestion of selectors) {
+    const locator = buildLocatorFromSuggestion(args.page, suggestion);
+
+    if (!locator) {
+      continue;
+    }
+
+    try {
+      await locator.first().click({
+        ...args.clickOptions,
+        timeout: args.clickOptions?.timeout ?? 8000,
+      });
+      console.log(`LLM healing succeeded using suggestion: ${suggestion}`);
+      return true;
+    } catch (attemptError) {
+      console.log(
+        `LLM healing attempt failed for suggestion "${suggestion}":`,
+        String(attemptError),
+      );
+    }
+  }
+
+  return false;
+}
+
 async function attemptSelfHeal(page: Page, meta: LocatorMeta, clickOptions: any): Promise<boolean> {
   if (!meta) {
     return false;
@@ -344,7 +385,7 @@ async function attemptLocatorSelfHeal(
 
       await loc.first().click({
         ...clickOptions,
-        timeout: clickOptions?.timeout ?? 5000,
+        timeout: clickOptions?.timeout ?? 300000,
       });
 
       console.log(
@@ -387,7 +428,7 @@ async function attemptRoleSelfHeal(
 
   await bestMatch.locator.click({
     ...clickOptions,
-    timeout: clickOptions?.timeout ?? 5000,
+    timeout: clickOptions?.timeout ?? 300000,
   });
 
   return true;
@@ -551,7 +592,15 @@ async function findBestTestIdMatch(
   let bestScore = Number.POSITIVE_INFINITY;
   let bestClickable = false;
   const clickableTags = new Set(['a', 'button', 'summary', 'label', 'input', 'textarea', 'select']);
-  const clickableRoles = new Set(['link', 'button', 'tab', 'menuitem', 'option', 'radio', 'checkbox']);
+  const clickableRoles = new Set([
+    'link',
+    'button',
+    'tab',
+    'menuitem',
+    'option',
+    'radio',
+    'checkbox',
+  ]);
 
   for (const frame of frames) {
     const candidates = frame.locator(pierceSelector('[data-testid]'));
@@ -585,7 +634,10 @@ async function findBestTestIdMatch(
     return null;
   }
 
-  const allowedDistance = Math.max(1, Math.ceil(Math.max(normalizedTarget.length, bestTestId.length) * 0.7));
+  const allowedDistance = Math.max(
+    1,
+    Math.ceil(Math.max(normalizedTarget.length, bestTestId.length) * 0.7),
+  );
   if (bestScore > allowedDistance) {
     return null;
   }
@@ -673,7 +725,7 @@ async function attemptTextLike(
       .first()
       .click({
         ...clickOptions,
-        timeout: clickOptions?.timeout ?? 5000,
+        timeout: clickOptions?.timeout ?? 300000,
       });
     console.log(`Self-healing: retrying ${label} using fuzzy match ${looseRegex}`);
     return true;
@@ -693,7 +745,7 @@ async function attemptTextLike(
   try {
     await bestMatch.locator.click({
       ...clickOptions,
-      timeout: clickOptions?.timeout ?? 5000,
+      timeout: clickOptions?.timeout ?? 300000,
     });
     return true;
   } catch (error) {
@@ -718,7 +770,7 @@ async function attemptTestIdLike(
       .first()
       .click({
         ...clickOptions,
-        timeout: clickOptions?.timeout ?? 5000,
+        timeout: clickOptions?.timeout ?? 300000,
       });
     console.log(`Self-healing: retrying getByTestId using fuzzy match ${looseRegex}`);
     return true;
@@ -738,7 +790,7 @@ async function attemptTestIdLike(
   try {
     await bestMatch.locator.click({
       ...clickOptions,
-      timeout: clickOptions?.timeout ?? 5000,
+      timeout: clickOptions?.timeout ?? 300000,
     });
     return true;
   } catch (error) {
@@ -827,6 +879,42 @@ function levenshtein(a: string, b: string): number {
   }
 
   return matrix[a.length][b.length];
+}
+
+async function safeGetPageContent(page: Page): Promise<string | null> {
+  try {
+    await page.waitForLoadState('domcontentloaded', { timeout: 2000 }).catch(() => undefined);
+    return await page.content();
+  } catch (contentError) {
+    console.log('Could not capture page content - page may be closed:', String(contentError));
+    return null;
+  }
+}
+
+function buildLocatorFromSuggestion(page: Page, suggestion: string): Locator | null {
+  const sanitized = suggestion.trim().replace(/^await\s+/, '').replace(/;$/, '');
+  if (!sanitized) {
+    return null;
+  }
+
+  const match = sanitized.match(
+    /^page\.(getByRole|getByText|getByLabel|getByPlaceholder|getByTestId|locator)\(([\s\S]*)\)$/,
+  );
+
+  if (!match) {
+    console.log(`Unsupported LLM locator suggestion "${suggestion}"`);
+    return null;
+  }
+
+  const [, method, argsSource] = match;
+
+  try {
+    const factory = new Function('page', `return page.${method}(${argsSource});`);
+    return factory(page) as Locator;
+  } catch (error) {
+    console.log(`Failed to build locator from LLM suggestion "${suggestion}":`, String(error));
+    return null;
+  }
 }
 
 // Helper function to parse LLM response
